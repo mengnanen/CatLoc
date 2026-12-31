@@ -1,0 +1,108 @@
+name: Sync CatLoc upstream
+
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: sync-catloc-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'mengnanen/CatLoc' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Sync all upstream branches and tags
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GIT_TERMINAL_PROMPT: '0'
+        shell: bash
+        run: |
+          gh auth setup-git --hostname github.com
+          git init --bare --quiet sync.git
+          cd sync.git
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git remote add upstream https://github.com/iiranlin/CatLoc.git
+
+          for remote in origin upstream; do
+            git fetch --no-tags "$remote" \
+              "+refs/heads/*:refs/sync/$remote/heads/*" \
+              "+refs/tags/*:refs/sync/$remote/tags/*"
+          done
+
+          git for-each-ref --format='%(refname)' refs/sync/upstream > upstream-refs.txt
+          updates=()
+          failures=0
+          branches=0
+          tags=0
+
+          while IFS= read -r ref; do
+            name=${ref#refs/sync/upstream/}
+            incoming=$(git rev-parse "$ref")
+            current=$(git rev-parse --verify --quiet "refs/sync/origin/$name" || true)
+
+            if [[ "$name" == tags/* ]]; then
+              tags=$((tags + 1))
+              if [[ -z "$current" ]]; then
+                updates+=("$incoming:refs/$name")
+              elif [[ "$current" != "$incoming" ]]; then
+                echo "Tag $name differs. Kept the fork's tag." >&2
+                failures=$((failures + 1))
+              fi
+              continue
+            fi
+
+            branches=$((branches + 1))
+            merge_message="Sync iiranlin/CatLoc: ${name#heads/} (upstream)"
+            if [[ -z "$current" ]]; then
+              if [[ -n "$(git ls-tree -r --name-only "$incoming" -- .github/workflows)" ]]; then
+                echo "New branch $name contains workflows and requires review." >&2
+                failures=$((failures + 1))
+                continue
+              fi
+              updates+=("$incoming:refs/$name")
+              continue
+            fi
+
+            # The second parent of each sync merge is the last published upstream tip.
+            last_sync=$(git log -1 --first-parent --merges --grep="$merge_message" \
+              --fixed-strings --format='%P' "$current")
+            read -r fork_parent base extra <<< "$last_sync"
+            if [[ -z "$base" || -n "$extra" ]]; then
+              base=$(git merge-base "$current" "$incoming" || true)
+            fi
+
+            if [[ "$base" == "$incoming" ]]; then
+              continue
+            fi
+            if [[ -z "$base" ]] || ! git diff --quiet "$base" "$incoming" -- .github/workflows; then
+              echo "Review upstream workflow changes or disconnected history on $name." >&2
+              failures=$((failures + 1))
+              continue
+            fi
+
+            target=$incoming
+            if ! git merge-base --is-ancestor "$current" "$incoming"; then
+              if ! tree=$(git merge-tree --write-tree --merge-base="$base" "$current" "$incoming"); then
+                echo "Merge conflict on $name. Kept the fork's branch." >&2
+                failures=$((failures + 1))
+                continue
+              fi
+              target=$(git -c user.name='github-actions[bot]' \
+                           -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+                           commit-tree "$tree" -p "$current" -p "$incoming" -m "$merge_message")
+            fi
+            updates+=("$target:refs/$name")
+          done < upstream-refs.txt
+
+          if (( ${#updates[@]} )); then
+            git push --atomic origin "${updates[@]}"
+          fi
+          printf 'Checked %s upstream branches and %s tags. Updated %s refs. Needs review: %s.\n' \
+            "$branches" "$tags" "${#updates[@]}" "$failures" | tee -a "$GITHUB_STEP_SUMMARY"
+          (( failures == 0 ))
